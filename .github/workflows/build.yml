@@ -1,0 +1,114 @@
+name: Build demise.jar
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+# least privilege by default; the release job below asks for more
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build with Forge 1.20.1 / Java 17
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # Works whether the project sits at the repo root, in a sub-folder, or was committed as a .zip.
+      - name: Locate the Gradle project
+        id: locate
+        shell: bash
+        run: |
+          set -euo pipefail
+          find_project() {
+            find . -maxdepth 4 \( -name settings.gradle -o -name settings.gradle.kts \) \
+              -not -path './.git/*' -not -path '*/node_modules/*' | head -n 1
+          }
+          found="$(find_project)"
+          if [ -z "$found" ]; then
+            echo "No settings.gradle in the checkout - looking for a zipped project..."
+            shopt -s nullglob
+            for z in ./*.zip; do
+              echo "Unzipping $z"
+              unzip -q -o "$z" -d "./_unzipped/$(basename "$z" .zip)"
+            done
+            found="$(find_project)"
+          fi
+          if [ -z "$found" ]; then
+            echo "::error::Could not find settings.gradle anywhere. Put the project (or a zip of it) in the repo."
+            exit 1
+          fi
+          dir="$(dirname "$found")"
+          echo "Gradle project: $dir"
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          # open-source cache backend, no extra terms of use to accept
+          cache-provider: basic
+          # only used when the project has no wrapper of its own
+          gradle-version: '8.8'
+
+      - name: Build
+        working-directory: ${{ steps.locate.outputs.dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+            ./gradlew build --no-daemon --stacktrace
+          else
+            gradle build --no-daemon --stacktrace
+          fi
+
+      - name: List build output
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: ls -la build/libs
+
+      - name: Upload demise.jar
+        uses: actions/upload-artifact@v7
+        with:
+          name: demise-jar
+          path: ${{ steps.locate.outputs.dir }}/build/libs/*.jar
+          if-no-files-found: error
+
+  release:
+    name: Attach jar to the GitHub release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download jar
+        uses: actions/download-artifact@v7
+        with:
+          name: demise-jar
+          path: dist
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" dist/*.jar \
+            --repo "${{ github.repository }}" \
+            --title "demise ${{ github.ref_name }}" \
+            --generate-notes
